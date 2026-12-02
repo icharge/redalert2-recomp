@@ -41,6 +41,11 @@
 #define E_NOTIMPL 0x80004001u
 #define E_FAIL 0x80004005u
 
+/* Signals the WOL match window's own 18-event array (slot 16 = match start). */
+static void wdt_signal_match_start(void);
+/* src/linux/script.c: the tracked WOL match window handle. */
+uint32_t ra2_match_window_hwnd(void);
+
 /* x86 layouts from the embedded WOLAPI type library (pointer fields are 4B). */
 typedef struct {
     int32_t gametype, chattype, timezone;
@@ -72,10 +77,17 @@ _Static_assert(sizeof(ra2_wolapi_session) == 504, "browser WOL session layout");
 
 #define WOL_LINE_CAP 4096u
 #define WOL_LINE_COUNT 128u
+/* The matchmaker's `Start <game>` handler (wonline.cpp). The retail sink
+ * passes it with the matching-server flag (dl=1); see receive_chat. */
+#ifdef RA2_TARGET_GAME
+#define WOL_START_HANDLER 0x0075B910u
+#else
+#define WOL_START_HANDLER 0x007A16B0u
+#endif
 static char g_lines[WOL_LINE_COUNT][WOL_LINE_CAP];
 static volatile uint32_t g_line_write, g_line_read;
 static wol_server g_server;
-static wol_server g_server_entry;
+static wol_server g_server_entry, g_server_mgl, g_server_wdt;
 static wol_channel g_channels[64];
 static wol_channel g_lobby, g_active_channel;
 static wol_user g_users[32];
@@ -118,6 +130,13 @@ static uint32_t g_joining_channel;
  * players the guests' connection plans stop matching (the start fails). */
 static uint32_t g_roster_wanted;
 static uint32_t g_starting_game, g_connected, g_connection_pending;
+static int g_wdt_mode_pending;
+/* This client is the passive peer of a WDT match that is starting. */
+static int g_wdt_passive_start;
+/* The WDT select screen is up (it asked for the cycle state). The match
+ * worker then looks for a "matching server" lobby, which the browser lobby
+ * does not have; see emit_channel_list. */
+static int g_wdt_screen;
 static char g_login[64], g_password[64], g_nick[32], g_current_channel[48];
 static struct { char nick[10], password[10]; } g_saved_nicks[11];
 static char g_attribute_name[64], g_attribute_value[256];
@@ -243,6 +262,10 @@ static wol_object g_chat = { .primary_iid = IID_WOL_CHAT, .event_iid = IID_WOL_C
 static wol_object g_channel = { .primary_iid = IID_WOL_CHANNEL, .event_iid = IID_WOL_CHANNEL_EVENTS };
 static wol_object g_profile = { .primary_iid = IID_WOL_PROFILE, .event_iid = IID_WOL_PROFILE_EVENTS };
 static uint32_t g_chat_vt, g_channel_vt, g_profile_vt, g_container_vt, g_point_vt;
+/* Create the WolChannel interface the game keeps at 0xA72D00 for its
+ * game-result submission (RequestGameresSend at vtable +0xC). */
+static uint32_t create_channel(const uint8_t *iid, uint32_t *out);
+static void ensure_gameres_object(void);
 /* Requests survive lobby return, but not a new match/login or sink replacement. */
 static struct { uint32_t id, sink, generation; } g_reports[8];
 static uint32_t g_report_id, g_report_generation;
@@ -276,6 +299,10 @@ static uint32_t event_call(uint32_t ordinal, uint32_t count, const uint32_t *val
     uint32_t method = MEM32(MEM32(sink) + 4u * (ordinal + 3u));
     return hle_call_guest(method, (int)count + 1, args);
 }
+
+/* The stock WOL match window (dialog 0x117) is dismissed through its own
+ * DLGPROC below; the chat sink's ordinal 16 is OnNetStatus and must not be
+ * synthesised. */
 
 static void copy_text(char *to, size_t capacity, const char *from) {
     if (!capacity) return;
@@ -349,6 +376,23 @@ static void emit_server_list(void) {
     g_server_entry = g_server;
     /* The prefix before ':' is a WOL locale, used for automatic selection. */
     snprintf(g_server_entry.name, sizeof g_server_entry.name, "%u:RA2Web", g_product_sku & 0xffu);
+    /* The mangler (GameSpy matchmaking) comes from a server-list entry labelled
+     * "MGL" (0x75E7AC tests for it); "GAM" is the game service. conndata is
+     * proto;host;port, so the mangler points at the same endpoint the WDT
+     * listener serves. */
+    g_server_mgl = g_server;
+    copy_text(g_server_mgl.name, sizeof g_server_mgl.name, "RA2Web MGL");
+    copy_text(g_server_mgl.connlabel, sizeof g_server_mgl.connlabel, "MGL");
+    copy_text(g_server_mgl.conndata, sizeof g_server_mgl.conndata, "TCP;172.29.99.1;29094");
+    /* The HLE drops loopback sends before they reach the page relay, so the
+     * mangler address must be a routable virtual IP for the browser path. */
+    g_server_wdt = g_server;
+    copy_text(g_server_wdt.name, sizeof g_server_wdt.name, "RA2Web WDT");
+    copy_text(g_server_wdt.connlabel, sizeof g_server_wdt.connlabel, "WDT");
+    copy_text(g_server_wdt.conndata, sizeof g_server_wdt.conndata, "TCP;127.0.0.1;29094");
+    g_server_wdt.next = 0;
+    g_server_mgl.next = (uint32_t)(uintptr_t)&g_server_wdt;
+    g_server_entry.next = (uint32_t)(uintptr_t)&g_server_mgl;
     g_server.next = (uint32_t)(uintptr_t)&g_server_entry;
     uint32_t values[] = { S_OK, (uint32_t)(uintptr_t)&g_server };
     event_call(0, 2, values); /* IChatEvent::OnServerList */
@@ -402,7 +446,7 @@ static void emit_channel_list(void) {
             g_lobby.max_users = 100;
             g_lobby.official = 1;
             g_lobby.current_users = g_lobby_users;
-            if (g_channel_count == 0) {
+            if (g_channel_count == 0 && !g_wdt_screen) {
                 uint32_t values[] = { S_OK, (uint32_t)(uintptr_t)&g_lobby };
                 event_call(5, 2, values); /* IChatEvent::OnChannelList */
                 return;
@@ -410,6 +454,23 @@ static void emit_channel_list(void) {
             /* Only quick-match lobbies exist so far: list the configured lobby too. */
             if (g_channel_count < sizeof g_channels / sizeof g_channels[0])
                 g_channels[g_channel_count++] = g_lobby;
+        }
+        /* The WDT select screen's match worker looks for a WOL "matching
+         * server" lobby (Lob_35_/Lob_38_) in this list. The browser lobby has
+         * no such channel, so show a synthetic one while the WDT screen is up;
+         * without it the client reports "Matching Server Not Found" and never
+         * starts the match. */
+        if (g_wdt_screen) {
+            for (int i = 0; i < 2 && g_channel_count < sizeof g_channels / sizeof g_channels[0]; i++) {
+                wol_channel *m = &g_channels[g_channel_count++];
+                memset(m, 0, sizeof *m);
+                snprintf(m->name, sizeof m->name, "Lob_%d_0", i ? 38 : 35);
+                copy_text(m->topic, sizeof m->topic, "RA2Web WDT matching");
+                m->max_users = 100;
+                m->min_users = 1;
+                m->current_users = 1;
+                m->official = 1;
+            }
         }
     }
     for (uint32_t i = 0; i < g_channel_count; i++)
@@ -617,6 +678,9 @@ static void parse_room_line(const char *line) {
     copy_text(channel->name, sizeof channel->name, fields[3] + 1);
     topic = strstr(fields[10], "::");
     read_channel_metadata(channel, topic ? topic + 2 : "");
+    /* An unsolicited type-33 LIST reply is the game list the matchmaker's
+     * Start handler resolves names against, not the lobby list. */
+    if (channel->type != 0) g_channel_list_lobby = 0;
 }
 
 static uint32_t virtual_ip(const char *name);
@@ -920,6 +984,21 @@ static void parse_roster(const char *line) {
         squad_remember(user->name, clan);
         squad_apply(user, clan);
     }
+    /* The WDT match worker pings the users of the matching lobby to find the
+     * matching agent. The browser lobby only lists the player, so show the
+     * server's match bot as that agent. */
+    if ((!strncmp(g_current_channel, "#Lob_35_", 8) ||
+         !strncmp(g_current_channel, "#Lob_38_", 8)) &&
+        g_user_count < sizeof g_users / sizeof g_users[0]) {
+        wol_user *bot = &g_users[g_user_count++];
+        memset(bot, 0, sizeof *bot);
+        copy_text(bot->name, sizeof bot->name, "matchbot");
+        bot->ipaddr = virtual_ip("matchbot");
+        /* The matching agent is the lobby's channel operator: the match
+         * worker skips channel operators when it builds its ping list and
+         * sends the match request to the operator instead. */
+        bot->flags = 1u;
+    }
     emit_user_list();
 }
 
@@ -1004,6 +1083,8 @@ static void disconnected(void) {
     if (!g_connected) return;
     g_connected = g_connection_pending = g_creating_channel = g_joining_channel = g_starting_game = 0;
     g_map_player_slots = g_requested_player_limit = 0;
+    g_wdt_screen = 0;
+    g_wdt_passive_start = 0;
     memset(&g_session, 0, sizeof g_session);
     g_current_channel[0] = '\0';
     g_user_count = g_channel_count = g_lobby_users = g_channel_list_lobby = 0;
@@ -1105,6 +1186,17 @@ static void receive_chat(const char *line) {
     /* An invitation to a game room ("\x01INVITE <room>\x01", from the page's FRIENDS tab) is for the
      * invited player's page (pm.ts shows it with a JOIN button), not for the game's chat. */
     if (!public && !strncmp(text, "\x01INVITE ", 8)) return;
+    /* World Domination's matchmaker announces the room with `Start <game>`, not
+     * `Matched`. The retail chat sink routes it through a slot that also sets dl=1;
+     * a normal private message arrives here instead, so call the handler directly
+     * (ecx = text, dl = 1) and let its join worker list and join the room. */
+    if (!public && !strcmp(sender, "matchbot") && !strncmp(text, "Start ", 6)) {
+        fprintf(stderr, "[wol] matchmaker %s\n", text);
+        g_ecx = (uint32_t)(uintptr_t)text;
+        g_edx = 1;
+        hle_call_guest(WOL_START_HANDLER, 0, NULL);
+        return;
+    }
     wol_user user = { 0 };
     copy_text(user.name, sizeof user.name, sender);
     for (uint32_t i = 0; i < g_user_count; i++)
@@ -1613,6 +1705,12 @@ static void handle_line(const char *line) {
     if (strstr(line, " 730 ")) { request_own_stats(); return; }
     if (strstr(line, " 322 ")) { parse_room_line(line); return; }
     if (strstr(line, " 323 ")) { emit_channel_list(); return; }
+    if (strstr(line, " 321 ")) {
+        /* A new LIST reply: drop the previous batch but keep the request kind,
+         * so a type-0 list can still add the synthetic WDT matching lobbies. */
+        g_channel_count = 0;
+        return;
+    }
     if (strstr(line, " 353 ")) { parse_roster(line); return; }
     if (strstr(line, " TOPIC ")) {
         const char *topic = strstr(line, " :");
@@ -1738,6 +1836,48 @@ static void handle_line(const char *line) {
         for (uint32_t i = 0; i < g_user_count; i++)
             if (g_users[i].flags & 1u) { copy_text(g_host_name, sizeof g_host_name, g_users[i].name); break; }
         apply_game_name();
+        if (strstr(session.channel, "WDT")) {
+            g_wdt_mode_pending = 1;
+            /* The match window's sink only accepts the match-found event in
+             * WDT state 1/2 and with the "match handled" latch clear. A passive
+             * guest can sit in state 3 with the latch set, so normalise both
+             * before delivering: this is a WDT start either way. */
+            fprintf(stderr, "[wol] wdt start gate: latch=%u state=%u screen=%u sink=%08X starting=%u\n",
+                MEM8(0xB2ABD9), MEM32(0xA3D2A4), MEM32(0xA3D298), g_chat.sink, g_starting_game);
+            MEM8(0xB2ABD9) = 0;
+            MEM32(0xA3D2A4) = 2;
+            log_users("startg");
+            /* The stock client fills the multiplayer session option bytes in
+             * its prematch dialog. A World Domination start skips that dialog,
+             * so they keep their bulk-data defaults - and 0xA3D2C2 (the
+             * "value only" defeat rule) then made both fresh houses count as
+             * defeated on frame 0, ending the match before it began. Clear it
+             * to the value a normal custom match has. */
+            MEM8(0xA3D2C2) = 0;
+            ensure_gameres_object();
+            /* Do not deliver the chat sink's ordinal 16 here: that is
+             * IChatEvent::OnNetStatus, so synthesising it feeds the game a
+             * bogus connection status. The match window is closed through its
+             * dialog proc below instead. */
+            wdt_signal_match_start();
+            /* The web HLE gives every dialog the same HWND, so a posted
+             * WM_COMMAND never reaches the match proc. Call its DLGPROC
+             * (0x75C830) directly with the Cancel command - before
+             * OnGameStart, so the loading dialog opens afterwards. Only the
+             * passive peer needs it; the room host closes its own window and
+             * cancelling it would abort the start. */
+            wol_user *self = user_for_name(g_nick);
+            if (!self || !(self->flags & 1u)) {
+                g_wdt_passive_start = 1;
+                uint32_t match_hwnd = ra2_match_window_hwnd();
+                if (!match_hwnd) match_hwnd = hle_first_hwnd();
+                if (match_hwnd) {
+                    uint32_t dismiss[4] = { match_hwnd, 0x111u, 0x5C0u, 0 };
+                    hle_call_guest(0x0075C830u, 4, dismiss); /* match dialog proc */
+                    fprintf(stderr, "[wol] match dialog Cancel (pre-start) on %08X\n", match_hwnd);
+                }
+            }
+        }
         g_starting_game = 0;
         wol_channel *channel = current_channel();
         uint32_t values[] = { S_OK, (uint32_t)(uintptr_t)channel,
@@ -1897,6 +2037,210 @@ static void m_stub_1(void) { RET(E_NOTIMPL, 1); }
 static void m_stub_2(void) { RET(E_NOTIMPL, 2); }
 static void m_stub_3(void) { RET(E_NOTIMPL, 3); }
 static void m_stub_4(void) { RET(E_NOTIMPL, 4); }
+
+/* WDT state packet: a 4-byte big-endian header (total length, kind), then
+ * records of an 8-byte header (4-byte ASCII tag, 16-bit kind, big-endian
+ * 16-bit length) and that many bytes padded to four. The client's WDTState
+ * constructor (0x76AC90) walks exactly this shape; see the WDT plan. */
+static uint8_t g_wdt_packet[4096];
+/* The page caches the RA2Web /wdt/state packet for the current and previous
+ * cycle when the WOL client connects. The game runs on an Emscripten worker,
+ * so hop to the page's main thread (as the WOL bridge does) and copy the
+ * cached bytes into the shared wasm heap. A miss falls back to the fixture. */
+static int wdt_fetch_from_page(int previous, uint8_t *out, int capacity) {
+    return MAIN_THREAD_EM_ASM_INT({
+        const fn = Module.ra2WdtState;
+        if (!fn) { console.log("wdt: no ra2WdtState"); return -1; }
+        const bytes = fn($0 ? "previous" : "current");
+        if (!bytes) { console.log("wdt: cache miss", $0); return -1; }
+        if (bytes.length > $2) { console.log("wdt: too large", bytes.length); return -1; }
+        HEAPU8.set(bytes, $1);
+        return bytes.length;
+    }, previous, (int)(uintptr_t)out, capacity);
+}
+static uint32_t wdt_rec(uint8_t *p, const char tag[4], const void *data, uint32_t len) {
+    memcpy(p, tag, 4);
+    p[4] = p[5] = 0;
+    p[6] = (uint8_t)(len >> 8);
+    p[7] = (uint8_t)len;
+    if (len) memcpy(p + 8, data, len);
+    uint32_t padded = (len + 3u) & ~3u;
+    memset(p + 8 + len, 0, padded - len);
+    return 8u + padded;
+}
+static uint32_t wdt_finish(uint8_t *p, uint32_t total, uint16_t kind) {
+    p[0] = (uint8_t)(total >> 8);
+    p[1] = (uint8_t)total;
+    p[2] = (uint8_t)(kind >> 8);
+    p[3] = (uint8_t)kind;
+    return total;
+}
+static uint32_t wdt_rec_u32(uint8_t *p, const char tag[4], uint32_t v) {
+    uint8_t b[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+    return wdt_rec(p, tag, b, 4);
+}
+static uint32_t wdt_rec_u8(uint8_t *p, const char tag[4], uint8_t v) {
+    return wdt_rec(p, tag, &v, 1);
+}
+/* One current-cycle state. The world map is 30 regions per continent, so the
+ * current cycle carries that many 44-byte territory records (the layout the
+ * parser at 0x72BFA0 consumes: id, art/name fields, the 0x28-byte stat groups
+ * and two 32-bit map coordinates). Values mirror WDTTerritory's defaults so
+ * the map code has complete records. */
+#define WDT_TERRITORIES 30
+/* Owner map: two bits per (row, column) cell, low bits first; row 0/1 are the
+ * playable sides, the last row is neutral. */
+static void wdt_owners(uint8_t *out, size_t bytes, uint32_t rows, uint32_t cols) {
+    memset(out, 0, bytes);
+    for (uint32_t r = 0; r + 1 < rows; r++)
+        for (uint32_t c = 0; c + 1 < cols; c += 2) {
+            uint32_t cell = r * cols + c;
+            if (cell / 4 < bytes) out[cell / 4] |= (uint8_t)((r + 1) << ((cell % 4) * 2));
+        }
+}
+static uint32_t wdt_state_current(uint8_t *p) {
+    uint8_t owners[15];
+    wdt_owners(owners, sizeof owners, 2, WDT_TERRITORIES);
+    uint8_t recs[WDT_TERRITORIES * 44];
+    memset(recs, 0, sizeof recs);
+    for (int i = 0; i < WDT_TERRITORIES; i++) {
+        uint8_t *rec = recs + i * 44;
+        rec[0] = (uint8_t)(i >> 8); rec[1] = (uint8_t)i;  /* territory id */
+        rec[2] = 0x8A; rec[3] = 0x8A;                     /* art/name index 10 */
+        rec[4] = 0x27; rec[5] = 0x10;                     /* 10000 */
+        rec[6] = 0x81;                                    /* weights 1, 0 */
+        rec[7] = 0x80;
+        rec[8] = 0x81; rec[9] = 0x81; rec[10] = 0x82;
+        rec[11] = 0x80;
+        rec[12] = 0; rec[13] = 100; rec[14] = 50; rec[15] = 0;
+        rec[16] = 100; rec[17] = 50; rec[18] = 0; rec[19] = 100;
+        rec[20] = 1; rec[21] = 100; rec[22] = 50; rec[23] = 0;
+        rec[24] = 100; rec[25] = 50; rec[26] = 0; rec[27] = 100; rec[28] = 50;
+        rec[29] = 0; rec[30] = 100; rec[31] = 50; rec[32] = 0;
+        rec[33] = 100; rec[34] = 50; rec[35] = 0;
+        memset(rec + 36, 0xFF, 8);                        /* coordinates: -1, -1 */
+    }
+    uint32_t n = 0;
+    n += wdt_rec_u32(p + 4 + n, "CRTK", 1);          /* faction rows - 1 */
+    n += wdt_rec_u32(p + 4 + n, "CYLN", 0);          /* cycle length - 1 */
+    n += wdt_rec(p + 4 + n, "MPVC", recs, (uint32_t)sizeof recs);
+    n += wdt_rec(p + 4 + n, "HSVC", owners, (uint32_t)sizeof owners);
+    n += wdt_rec_u8(p + 4 + n, "CMID", 0);
+    n += wdt_rec_u32(p + 4 + n, "CYID", 1);
+    n += wdt_rec_u32(p + 4 + n, "TICC", 30);
+    n += wdt_rec(p + 4 + n, "WURL", "https://example.invalid/wdt", 27);
+    n += wdt_rec(p + 4 + n, "SDSC", "Alpha cycle", 11);
+    n += wdt_rec(p + 4 + n, "LDSC", "World Domination test cycle", 27);
+    return 4u + n;
+}
+/* The previous cycle has no territory records; the parser derives the map
+ * width (30) and takes the row count from TOTK. */
+static uint32_t wdt_state_previous(uint8_t *p) {
+    uint8_t owners[15]; /* 2 rows x 30 cells, 2 bits each */
+    wdt_owners(owners, sizeof owners, 2, WDT_TERRITORIES);
+    uint32_t n = 0;
+    n += wdt_rec_u32(p + 4 + n, "TOTK", 1);
+    n += wdt_rec_u32(p + 4 + n, "CYLN", 0);
+    n += wdt_rec(p + 4 + n, "HSVC", owners, (uint32_t)sizeof owners);
+    n += wdt_rec_u8(p + 4 + n, "CMID", 0);
+    n += wdt_rec_u32(p + 4 + n, "CYID", 0);
+    n += wdt_rec(p + 4 + n, "WURL", "https://example.invalid/wdt", 27);
+    n += wdt_rec(p + 4 + n, "SDSC", "Alpha cycle", 11);
+    n += wdt_rec(p + 4 + n, "LDSC", "World Domination test cycle", 27);
+    return 4u + n;
+}
+static void wdt_deliver(const uint8_t *packet, uint32_t len) {
+    uint32_t sink = g_channel.sink;
+    if (!sink) return;
+    /* slot 8 of CComObject<CNetUtilEventSink>'s vtable: OnWDTState
+     * (this, unused, packet, length) — the client reads the packet from the
+     * third stack slot and the length from the fourth (RA2 0x75D210). */
+    uint32_t method = MEM32(MEM32(sink) + 8u * 4u);
+    uint32_t args[4] = { sink, 0, (uint32_t)(uintptr_t)packet, len };
+    fprintf(stderr, "[wdt] OnWDTState fn=%08X len=%u\n", method, len);
+    hle_call_guest(method, 4, args);
+    uint32_t state = MEM32(0xB2AD68u + 4u);
+    if (state) fprintf(stderr, "[wdt] state=%08X width=%u rows=%u terr=%08X prev=%u\n",
+                       state, MEM32(state + 0x20), MEM32(state + 0x24),
+                       MEM32(state + 0x44), MEM8(state + 0x48));
+}
+/* The stock WOLAPI opens an asynchronous connection and leaves its event in
+ * the game's 18-entry wait array at 0xB264F8; Get_WDT_State_Silent waits for
+ * entry 11 (0xB) and treats it as the ready signal, then asks for the previous
+ * cycle (flag 5) and waits again. The browser has no such socket, so publish
+ * real HLE events and signal entry 11 when the requested state is ready. */
+#define WDT_EVENT_COUNT 18
+#define WDT_EVENT_READY 11
+#define WDT_EVENT_ARRAY 0xB264F8u
+static uint32_t g_wdt_events[WDT_EVENT_COUNT];
+static void wdt_events_ready(void) {
+    if (!g_wdt_events[0]) {
+        uint32_t create = hle_resolve("CreateEventA");
+        for (int i = 0; i < WDT_EVENT_COUNT; i++) {
+            uint32_t a[4] = { 0, 0, 0, 0 };
+            g_wdt_events[i] = hle_call_guest(create, 4, a);
+            MEM32(WDT_EVENT_ARRAY + 4u * (uint32_t)i) = g_wdt_events[i];
+        }
+    }
+    uint32_t args[1] = { g_wdt_events[WDT_EVENT_READY] };
+    hle_call_guest(hle_resolve("SetEvent"), 1, args);
+}
+/* The stock match window pumps its own 18-event array (0xB264F8) and runs the
+ * match worker from slot 16. A passive peer that never receives the
+ * matchmaker message otherwise stays in that window forever. */
+static void wdt_signal_match_start(void) {
+    if (!g_wdt_events[0]) wdt_events_ready();
+    uint32_t args[1] = { g_wdt_events[16] };
+    hle_call_guest(hle_resolve("SetEvent"), 1, args);
+    fprintf(stderr, "[wol] signalled WDT match-start event 16\n");
+}
+static void m_wdt_request_state(void) {
+    fprintf(stderr, "[wdt] RequestWDTState args %08X %08X %08X %08X sink %08X chat %08X\n",
+            A32(0), A32(1), A32(2), A32(3), g_channel.sink, g_chat.sink);
+    /* The WDT screen is up: the next LIST 33 from the match screen is the WDT
+     * match start, not the ordinary lobby game-list refresh. */
+    g_wdt_screen = 1;
+    browser_send("wdtarmed");
+    int previous = (A32(3) & 4u) != 0;
+    int fetched = wdt_fetch_from_page(previous, g_wdt_packet, (int)sizeof g_wdt_packet);
+    if (fetched > 0) {
+        fprintf(stderr, "[wdt] server state %s %d bytes\n", previous ? "previous" : "current", fetched);
+        wdt_deliver(g_wdt_packet, (uint32_t)fetched);
+    } else {
+        uint32_t total = previous ? wdt_state_previous(g_wdt_packet)
+                                  : wdt_state_current(g_wdt_packet);
+        wdt_deliver(g_wdt_packet, wdt_finish(g_wdt_packet, total, 0));
+    }
+    wdt_events_ready();
+    RET(S_OK, 4);
+}
+/* The WDT select screen commits the territory under the pointer
+ * (`sub_0072E050` at the pick branch: map hit test -> [map+0x460]). Report it
+ * to the lobby as soon as it changes so the server can attribute the match to
+ * the clicked region; the server holds its LIST 33 start briefly for this. */
+void ra2_wdt_pick(int territory) {
+    /* 0..29 is a continent's territory set; 0xFF is the hit test's "none". */
+    if (territory < 0 || territory > 29) return;
+    char line[48];
+    snprintf(line, sizeof line, "wdtstart %d", territory);
+    fprintf(stderr, "[wdt] pick %d\n", territory);
+    browser_send(line);
+}
+
+/* Starting a WDT match switches the display from the 640 select screen back to
+ * the configured size. The lobby's STARTG handler sets this flag only for the
+ * WDT room, so ordinary WOL matches are untouched. */
+/* True while this client is the passive (non-operator) peer of a WDT match
+ * that is starting; the lifted WDT start loop uses it to take the same exit
+ * the room host takes once the game is under way. */
+int ra2_wdt_passive_peer(void) { return g_wdt_passive_start; }
+
+int ra2_wdt_take_mode_switch(void) {
+    int pending = g_wdt_mode_pending;
+    g_wdt_mode_pending = 0;
+    return pending;
+}
+
 /* WOLAPI's gametype table: the game turns each entry's bitmap name into a
  * gtNN.bmp surface. The browser has no gametype table, and returning
  * E_NOTIMPL left the caller's out parameters uninitialized; the game then fed
@@ -1925,18 +2269,103 @@ static void m_stub_6(void) { RET(E_NOTIMPL, 6); }
 static void m_stub_7(void) { RET(E_NOTIMPL, 7); }
 static void m_idle_pump(void) { RET(S_OK, 1); }
 
-static void m_chat_pump(void) { pump_lines(); RET(S_OK, 1); }
+/* World Domination matchmaking ("mangler"): before STARTG the client pings the
+ * MGL address over UDP with a 76-byte game-net frame. The browser has no socket,
+ * so the HLE queues each send; answer it here with the same frame so the client
+ * sees a responding matchmaker. Frames: address, source port, destination port
+ * (network order), payload. */
+extern int hle_ws_udp_pop(uint8_t *packet, uint32_t capacity);
+extern int hle_ws_udp_push(const uint8_t *packet, uint32_t length);
+#define WDT_MANGLER_PORT 29094
+/* The game packet's checksum: rotl(h, 1) + each little-endian dword. The
+ * 4-byte value is stored ahead of the 72-byte packet data. */
+static uint32_t wdt_packet_crc(const uint8_t *data, int length) {
+    uint32_t hash = 0;
+    for (int i = 0; i + 3 < length; i += 4) {
+        uint32_t word = (uint32_t)data[i] | (uint32_t)data[i + 1] << 8 |
+                        (uint32_t)data[i + 2] << 16 | (uint32_t)data[i + 3] << 24;
+        hash = (hash << 1) | (hash >> 31);
+        hash += word;
+    }
+    return hash;
+}
+static void service_mangler(void) {
+    /* Only before STARTG: during a match the relay owns the outbound queue. */
+    if (g_session.game_id[0]) return;
+    uint8_t frame[1600];
+    for (int n = 0; n < 16; n++) {
+        int size = hle_ws_udp_pop(frame, (uint32_t)sizeof frame);
+        if (size <= 0) return;
+        uint16_t destination = (uint16_t)((frame[6] << 8) | frame[7]);
+        if (destination != WDT_MANGLER_PORT) continue;
+        if (size < 8 + 0x32) continue;
+        uint16_t source = (uint16_t)((frame[4] << 8) | frame[5]);
+        /* Only the firewall-probe frame: a 72-byte game packet whose data has
+         * magic 0xAA03 at offset 0x0e and a 0x2b length at offset 0x10. Other
+         * 76-byte netcode traffic to the mangler port is not a query. */
+        const uint8_t *data = frame + 8;
+        if (size < 8 + 4 + 0x14) continue;
+        if (data[4 + 0x0e] != 0x03 || data[4 + 0x0f] != 0xAA || data[4 + 0x10] != 0x2B) continue;
+        /* Reply: the mangler is the sender, the game's spare port is the target.
+         * The validator (0x5BA194) accepts the request's own game packet once
+         * its length at 0x10 is raised from 0x2b to 0x2c and the packet CRC is
+         * recomputed. */
+        uint8_t reply[1600];
+        memcpy(reply, frame, (size_t)size);
+        const char *echo = getenv("WDT_MANGLER_ECHO");
+        if (!echo || !*echo) {
+            uint8_t *payload = reply + 8;
+            int payload_len = size - 8;
+            /* The request's game packet has magic 0xAA03 at data offset
+             * 0x0e and a 0x2b length at data offset 0x10. The reply the
+             * validator accepts is the same packet with a 0x2c (44) length.
+             * Recompute the packet CRC (first four payload bytes). */
+            if (payload_len < 4 + 0x14) continue;
+            payload[4 + 0x10] = 0x2C;
+            payload[4 + 0x11] = 0;
+            payload[4 + 0x12] = 0;
+            payload[4 + 0x13] = 0;
+            uint32_t crc = wdt_packet_crc(payload + 4, payload_len - 4);
+            payload[0] = (uint8_t)crc; payload[1] = (uint8_t)(crc >> 8);
+            payload[2] = (uint8_t)(crc >> 16); payload[3] = (uint8_t)(crc >> 24);
+        }
+        reply[0] = 172; reply[1] = 29; reply[2] = 99; reply[3] = 1;
+        reply[4] = (uint8_t)(WDT_MANGLER_PORT >> 8); reply[5] = (uint8_t)WDT_MANGLER_PORT;
+        reply[6] = (uint8_t)(source >> 8); reply[7] = (uint8_t)source;
+        hle_ws_udp_push(reply, (uint32_t)size);
+        fprintf(stderr, "[wdt] mangler reply %d bytes to port %u\n", size - 8, source);
+    }
+}
+
+static void m_chat_pump(void) { service_mangler(); pump_lines(); RET(S_OK, 1); }
 static void m_net_pump_pings(void);
-static void m_net_pump(void) { pump_lines(); m_net_pump_pings(); RET(S_OK, 1); }
+static void m_net_pump(void) { service_mangler(); pump_lines(); m_net_pump_pings(); RET(S_OK, 1); }
 static uint32_t read_be32(const uint8_t *p) {
     return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
 }
 static void m_net_gameres_send(void) {
-    const uint8_t *data = APTR(3);
-    uint32_t length = A32(4), ptr = A32(3), number = 0;
+    const uint8_t *data = NULL;
+    uint32_t length = 0, number = 0;
     size_t heap_size = emscripten_get_heap_size();
-    if (!ptr || ptr > heap_size || length < 4 || length > 32768 || length > heap_size - ptr) RET(E_POINTER, 5);
-    if (((uint32_t)data[0] << 8 | data[1]) != length || data[2] || data[3]) RET(E_FAIL, 5);
+    fprintf(stderr, "[wol] gameres send %08X %08X %08X %08X %08X\n",
+        A32(1), A32(2), A32(3), A32(4), A32(5));
+    /* The record is passed both as a pointer and as an explicit buffer/length;
+     * the argument order differs between the lobby and the game-start send, so
+     * accept the first pair whose header matches (big-endian length, zero
+     * kind). */
+    static const int pairs[4][2] = { { 3, 4 }, { 4, 5 }, { 2, 3 }, { 5, 4 } };
+    for (int i = 0; i < 4 && !data; i++) {
+        uint32_t ptr = A32(pairs[i][0]), len = A32(pairs[i][1]);
+        if (!ptr || ptr > heap_size || len < 8 || len > 32768 || len > heap_size - ptr) continue;
+        const uint8_t *candidate = (const uint8_t *)(uintptr_t)ptr;
+        if ((((uint32_t)candidate[0] << 8) | candidate[1]) == len &&
+            candidate[2] == 0 && candidate[3] == 0) {
+            data = candidate;
+            length = len;
+        }
+    }
+    if (!data) { fprintf(stderr, "[wol] gameres: no packet in args\n"); RET(E_FAIL, 5); }
+    fprintf(stderr, "[wol] gameres packet len=%u\n", length);
     for (uint32_t at = 4; at < length;) {
         if (length - at < 8) RET(E_FAIL, 5);
         uint32_t size = (uint32_t)data[at + 6] << 8 | data[at + 7];
@@ -2142,6 +2571,8 @@ static void m_chat_request_logout(void) {
     memset(&g_session, 0, sizeof g_session);
     g_connected = g_connection_pending = g_starting_game = 0;
     g_creating_channel = g_joining_channel = 0;
+    g_wdt_mode_pending = 0;
+    g_wdt_screen = 0;
     browser_stop(); g_pending_logout = 1; RET(S_OK, 1);
 }
 static void m_chat_request_private_game_options(void) {
@@ -2545,12 +2976,32 @@ static uint32_t create_channel(const uint8_t *iid, uint32_t *out) {
         { "WolChannel::RequestLadderList", m_net_ladder_list }, { "WolChannel::RequestPing", m_net_request_ping },
         { "WolChannel::PumpMessages", m_net_pump },
         { "WolChannel::GetAvgPing", m_net_get_avg_ping }, { "WolChannel::RequestNewNick", m_stub_7 },
-        { "WolChannel::RequestAgeCheck", m_stub_5 }, { "WolChannel::RequestWDTState", m_stub_4 },
+        { "WolChannel::RequestAgeCheck", m_stub_5 }, { "WolChannel::RequestWDTState", m_wdt_request_state },
         { "WolChannel::RequestLocaleLadderList", m_net_ladder_list_locale }, { "WolChannel::RequestLocaleLadderSearch", m_net_ladder_search_locale },
         { "WolChannel::RequestHighscore", m_net_highscore }, { 0, 0 }
     };
     if (!g_channel_vt) g_channel_vt = hle_com_vtable(methods);
-    return create_object(&g_channel, g_channel_vt, iid, out);
+    uint32_t status = create_object(&g_channel, g_channel_vt, iid, out);
+    /* The native client keeps the WolChannel interface here and submits game
+     * results through `[[0xA72D00]+0xC]` (RequestGameresSend, 0x69A0E1). The
+     * browser build never created that object, so the submit was skipped and
+     * the built GameRes packet discarded. */
+    if (status == S_OK && out) MEM32(0xA72D00) = *out;
+    return status;
+}
+
+/* The game submits its GameRes packet through `[[0xA72D00]+0xC]`; the browser
+ * build never created that interface, so the submit at 0x69A0E1 was skipped
+ * and the finished match never reported. Create it before the match ends. */
+static void ensure_gameres_object(void) {
+    if (MEM32(0xA72D00)) return;
+    static const uint8_t any_iid[16] = { 0 };
+    uint32_t object = 0;
+    uint32_t status = create_channel(any_iid, &object);
+    if (status == S_OK && object) {
+        MEM32(0xA72D00) = object;
+        fprintf(stderr, "[wol] game-result interface %08X\n", object);
+    }
 }
 
 static uint32_t create_profile(const uint8_t *iid, uint32_t *out) {

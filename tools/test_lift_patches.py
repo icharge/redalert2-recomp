@@ -54,6 +54,8 @@ from run_lift import (
     PAGE_CURSOR_ENTRY,
     page_cursor_patches,
     PAGE_CURSOR_PALETTE_SITES,
+    WDT_SITES,
+    wdt_patches,
     page_cursor_palette_patches,
 )
 
@@ -426,6 +428,107 @@ class YROnlinePatchTests(unittest.TestCase):
                 self.assertEqual(yr_online_patches(self.image(corrupt=va), 0), {})
         self.assertEqual(yr_online_patches(self.image(jle_target=0x00789B00), 0), {})
         self.assertEqual(yr_online_patches(self.image(off_target=0x00789B90), 0), {})
+
+
+class WDTPatchTests(unittest.TestCase):
+    """World Domination's hover and its 640x480 limit (run_lift.py wdt_patches)."""
+
+    @staticmethod
+    def image(target, corrupt=None):
+        sites = WDT_SITES[target]
+        code = bytearray(0x00800000)
+        for name in ('hover', 'resolution', 'prompt', 'ini_width', 'ini_height', 'pick', 'pick_update', 'game_start', 'logout', 'art', 'thumbnail'):
+            if name not in sites:
+                continue
+            va, shape = sites[name]
+            raw = bytes.fromhex(shape)
+            code[va:va + len(raw)] = raw
+        if corrupt is not None:
+            code[corrupt] ^= 0xFF
+        return bytes(code)
+
+    def test_every_edition_patches_the_hover_site_and_keeps_the_640_switch(self):
+        for target in ('game', 'gamemd'):
+            with self.subTest(target=target):
+                sites = WDT_SITES[target]
+                patches = wdt_patches(self.image(target), 0, target)
+                self.assertIn(sites['hover'][0], patches)
+                self.assertNotIn(sites['resolution'][0], patches)
+
+    def test_wdt_switches_to_640_without_overwriting_the_configured_size(self):
+        for target in ('game', 'gamemd'):
+            with self.subTest(target=target):
+                sites = WDT_SITES[target]
+                patches = wdt_patches(self.image(target), 0, target)
+                self.assertIn('goto L_%08X;' % sites['prompt_target'], patches[sites['prompt'][0]])
+                self.assertIn('keep the configured width', patches[sites['ini_width'][0]])
+                self.assertIn('keep the configured height', patches[sites['ini_height'][0]])
+
+    def test_a_match_starts_at_the_configured_size(self):
+        for target in ('game', 'gamemd'):
+            with self.subTest(target=target):
+                sites = WDT_SITES[target]
+                patches = wdt_patches(self.image(target), 0, target)
+                body = patches[sites['game_start'][0]]
+                self.assertIn('sub_%08X' % sites['mode_set'], body)
+                self.assertIn('MEM32(0x%08Xu) > 0x280u' % sites['mode_width'], body)
+                self.assertIn('esp = esp - 0x90u;', body)
+                self.assertIn('ra2_wdt_take_mode_switch()', body)
+                self.assertIn('RECOMP_CALL(sub_%08X)' % sites['mode_set'], body)
+
+    def test_logout_returns_to_the_800x600_shell(self):
+        for target in ('game', 'gamemd'):
+            with self.subTest(target=target):
+                sites = WDT_SITES[target]
+                patches = wdt_patches(self.image(target), 0, target)
+                body = patches[sites['logout'][0]]
+                self.assertIn('ecx = 0x320u; edx = 0x258u;', body)
+                self.assertIn('MEM32(0x%08Xu) != 0x320u' % sites['current_width'], body)
+
+    def test_a_territory_pick_is_reported_to_the_lobby(self):
+        for target in ('game', 'gamemd'):
+            with self.subTest(target=target):
+                sites = WDT_SITES[target]
+                patches = wdt_patches(self.image(target), 0, target)
+                for name in ('pick', 'pick_update'):
+                    body = patches[sites[name][0]]
+                    self.assertIn('ra2_wdt_pick((int)eax)', body)
+                    self.assertIn('MEM32(esi + 0x460) = eax;', body)
+
+    def test_a_mouse_move_runs_the_same_hit_test_as_wm_nchittest(self):
+        for target in ('game', 'gamemd'):
+            with self.subTest(target=target):
+                sites = WDT_SITES[target]
+                patches = wdt_patches(self.image(target), 0, target)
+                body = patches[sites['hover'][0]]
+                self.assertIn('if (ebx == 0x200u || ebx == 0x201u) goto L_%08X;'
+                              % sites['hover_target'], body)
+                self.assertIn('ebx = ebx - 0x202u;', body)
+
+    def test_the_stock_640x480_switch_is_kept(self):
+        """The WDT screen is authored for 640x480; its layout is wrong elsewhere."""
+        for target in ('game', 'gamemd'):
+            with self.subTest(target=target):
+                sites = WDT_SITES[target]
+                patches = wdt_patches(self.image(target), 0, target)
+                self.assertNotIn(sites['resolution'][0], patches)
+
+    def test_a_negative_gt_index_skips_the_thumbnail_surface(self):
+        """A game-list row with no type used to build gt-1.bmp and crash."""
+        for target in ('game', 'gamemd'):
+            with self.subTest(target=target):
+                sites = WDT_SITES[target]
+                patches = wdt_patches(self.image(target), 0, target)
+                body = patches[sites['thumbnail'][0]]
+                self.assertIn('if ((int32_t)esi >= 0 && (int32_t)edx >= 0)', body)
+                self.assertIn(sites['thumbnail_call'], body)
+
+    def test_a_different_build_gets_no_wdt_patches(self):
+        for target in ('game', 'gamemd'):
+            for name in ('hover', 'resolution'):
+                with self.subTest(target=target, name=name):
+                    va = WDT_SITES[target][name][0]
+                    self.assertEqual(wdt_patches(self.image(target, corrupt=va), 0, target), {})
 
 
 class ReconnectPatchTests(unittest.TestCase):

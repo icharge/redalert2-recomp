@@ -1455,6 +1455,194 @@ def yr_online_patches(code, cs):
     return out
 
 
+# World Domination (RA2, YR). The faction screen's window proc only reads
+# WM_NCHITTEST for its hover and click: [this+0xC] is set by that hit test and
+# WM_LBUTTONUP commits it. win32hle now sends WM_NCHITTEST, but a client can
+# also deliver only WM_MOUSEMOVE (and the child dialog's client coordinates
+# are the 0,0-based ones the hit test expects), so route a mouse move and the
+# button-down through the same hit test as well (a click without a prior move
+# still sets the side it commits). The other site skips the stock 640x480 query and
+# prompt: the WDT art is 640x480, but the game no longer has to switch the
+# display mode (and refuse to enter when the player says No). The WDT dialog
+# stays at its native size; the display keeps the player's resolution.
+WDT_SITES = {
+    'game': {
+        'hover': (0x00768B29, '81eb02020000'),       # sub ebx, 0x202 (messages over WM_COMMAND)
+        'hover_target': 0x00768A3B,                  # the WM_NCHITTEST hit test
+        'resolution': (0x00768EAA, '0f8ea0000000'),  # jle 0x768f50 (the 640 check)
+        'resolution_target': 0x00768F50,
+        # The WDT screen is authored for 640x480. Skip the "change to 640?"
+        # prompt and take the yes path directly. The two INI writes are skipped
+        # too: they used to overwrite the player's configured size with
+        # 640x480, so the match and logout inherited it.
+        'prompt': (0x00768EB0, '6881010000'),
+        'prompt_target': 0x00768F07,
+        'ini_width': (0x00768F32, '8935380ba400'),
+        'ini_height': (0x00768F38, 'c7053c0ba400e0010000'),
+        # A territory click commits at WDTSel: [map+0x460] = id. The update path
+        # (0x72E389) tracks the pointer and the click handler (0x72E51F) commits
+        # it; report both so a late click can retarget the started match.
+        'pick_update': (0x0072E389, '898660040000'),
+        'pick': (0x0072E51F, '898660040000'),
+        'wol_to_game': (0x007690DD, '83fe060f84'),
+        # Starting the game switches back to the configured size (the INI width
+        # and height the WDT entry deliberately leaves alone). OnGameStart
+        # (slot 23) is the deterministic point: it runs for every STARTG.
+        'game_start': (0x00761570, '81ec90000000'),
+        # Leaving Westwood Online returns to the 800x600 shell menu, whatever
+        # the 640 WDT screen left the display at.
+        'logout': (0x0075EEB0, '8b44240885c07c09'),
+        'current_width': 0x8523E0,
+        'mode_set': 0x00543A70,
+        'mode_width': 0xA40B38,
+        'mode_height': 0xA40B3C,
+        # A WDT theme with no song stream leaves [theme+0x24] null; the next
+        # song lookup dereferences it and aborts the screen transition.
+        'theme': (0x0072A685, '8b4e248b01ff507c'),
+        'theme_target': 0x0072A6C0,
+        # The WDT map opening is a Bink movie; the page's Bink backend fails on
+        # it and the map screen closes before drawing. Skip the movie object.
+        'movie': (0x007299C0, '7432'),
+        'movie_target': 0x007299F4,
+        # The shipped WDT art is the 640 set (472x448 background/overlays). At
+        # wider resolutions the loader reads Art_<width>/Art_800, whose assets
+        # are not shipped, and the map draws blank. Force the 640 key.
+        'art': (0x007295DC, '8b15e0238500'),
+        # The WOL game list builds a gt%d.bmp thumbnail for each room. A room
+        # with no game type yields a negative index, and the loader returns an
+        # invalid bitmap that BSurface copies from (memory access out of bounds
+        # on the second login after a WDT match). Skip the surface for gt<0.
+        'thumbnail': (0x0075F1CB, 'e870cef2ff'),
+        'thumbnail_call': 'BSurface__constructor_0068C040',
+    },
+    'gamemd': {
+        'hover': (0x007AF829, '81eb02020000'),
+        'hover_target': 0x007AF73B,
+        'resolution': (0x007AFBAA, '0f8ea0000000'),
+        'resolution_target': 0x007AFC50,
+        'prompt': (0x007AFBB0, '6881010000'),
+        'prompt_target': 0x007AFC07,
+        'ini_width': (0x007AFC32, '893584eba800'),
+        'ini_height': (0x007AFC38, 'c70588eba800e0010000'),
+        'pick_update': (0x0076D0D9, '898660040000'),
+        'pick': (0x0076D26F, '898660040000'),
+        'game_start': (0x007A7B60, '81ec90000000'),
+        'logout': (0x007A5220, '8b44240885c07c09'),
+        'current_width': 0x8A00A4,
+        'mode_set': 0x00561180,
+        'mode_width': 0xA8EB84,
+        'mode_height': 0xA8EB88,
+        'art': (0x007682AC, '8b15a4008a00'),
+        'thumbnail': (0x007A552B, 'e81042f1ff'),
+        'thumbnail_call': 'BSurface__constructor_006B9740',
+    },
+}
+
+
+def wdt_patches(code, cs, target):
+    """World Domination: hover, territory pick and the 640x480 screen.
+
+    WDT is authored for 640x480, so entering it switches the display to 640 and
+    leaves the player's configured size alone; starting a game (or logging out)
+    then uses that configured size again. Every site is checked by its bytes
+    first: a different build gets none."""
+    sites = WDT_SITES[target]
+
+    def at(va, hexbytes):
+        raw = bytes.fromhex(hexbytes)
+        return code[va - cs:va - cs + len(raw)] == raw
+
+    if not all(at(va, shape) for va, shape in
+               (sites['hover'], sites['resolution'])):
+        print('[*] wdt_patches: a site does not match this build; no World Domination patches')
+        return {}
+    tag = '/* remaster: World Domination hover and screen mode, run_lift.py wdt_patches */'
+    hover_va = sites['hover'][0]
+    # Keep the stock 640x480 display switch when WDT opens: the WDT layout, click
+    # map and selection screen are authored for 640, and drawing them unscaled in
+    # a wide window misplaces the map/selection. The INI writes below are skipped
+    # so the switch is temporary (match and logout use the configured size).
+    out = {
+        hover_va: ('@replace:if (ebx == 0x200u || ebx == 0x201u) goto L_%08X; '
+                   'ebx = ebx - 0x202u; %s' % (sites['hover_target'], tag)),
+    }
+    prompt = sites.get('prompt')
+    if prompt and at(*prompt):
+        out[prompt[0]] = ('@replace:goto L_%08X; '
+                          '/* remaster: WDT switches to 640 without asking, run_lift.py wdt_patches */'
+                          % sites['prompt_target'])
+    ini_width = sites.get('ini_width')
+    if ini_width and at(*ini_width):
+        out[ini_width[0]] = ('@replace:/* remaster: keep the configured width, run_lift.py wdt_patches */')
+    ini_height = sites.get('ini_height')
+    if ini_height and at(*ini_height):
+        out[ini_height[0]] = ('@replace:/* remaster: keep the configured height, run_lift.py wdt_patches */')
+    pick = sites.get('pick')
+    if pick and at(*pick):
+        out[pick[0]] = ('@replace:{ extern void ra2_wdt_pick(int); '
+                        'MEM32(esi + 0x460) = eax; ra2_wdt_pick((int)eax); } '
+                        '/* remaster: report the clicked WDT territory, run_lift.py wdt_patches */')
+    pick_update = sites.get('pick_update')
+    if pick_update and at(*pick_update):
+        out[pick_update[0]] = ('@replace:{ extern void ra2_wdt_pick(int); '
+                               'MEM32(esi + 0x460) = eax; ra2_wdt_pick((int)eax); } '
+                               '/* remaster: report the hovered WDT territory, run_lift.py wdt_patches */')
+    wol_to_game = sites.get('wol_to_game')
+    if wol_to_game and at(*wol_to_game):
+        out[wol_to_game[0]] = ('@replace:{ extern int ra2_wdt_passive_peer(void); '
+                               'if (ra2_wdt_passive_peer()) esi = 6; } '
+                               '/* remaster: passive WDT peer takes the WDT start exit, '
+                               'run_lift.py wdt_patches */')
+    game_start = sites.get('game_start')
+    if game_start and at(*game_start):
+        width_va = sites['mode_width']
+        height_va = sites['mode_height']
+        mode_set = sites['mode_set']
+        # The WDT entry switched to 640 but kept the configured size in the INI
+        # globals. OnGameStart (the sink slot that receives STARTG) switches the
+        # display back to it before the game creates its surfaces.
+        out[game_start[0]] = (
+            '@replace:esp = esp - 0x90u; { extern void sub_%08X(void); '
+            'extern int ra2_wdt_take_mode_switch(void); '
+            'if (ra2_wdt_take_mode_switch() && MEM32(0x%08Xu) > 0x280u) { '
+            'ecx = MEM32(0x%08Xu); edx = MEM32(0x%08Xu); '
+            'RECOMP_CALL(sub_%08X); } } /* 0x%08X: sub esp, 0x90 */ '
+            '/* remaster: the match starts at the configured size, run_lift.py wdt_patches */'
+            % (mode_set, width_va, width_va, height_va, mode_set, game_start[0]))
+    logout = sites.get('logout')
+    if logout and at(*logout):
+        mode_set = sites['mode_set']
+        current = sites['current_width']
+        out[logout[0]] = (
+            '@replace:{ extern void sub_%08X(void); '
+            'if (MEM32(0x%08Xu) != 0x320u) { ecx = 0x320u; edx = 0x258u; '
+            'RECOMP_CALL(sub_%08X); } } eax = MEM32(esp + 0x8); '
+            '/* 0x%08X: mov eax, dword ptr [esp + 8] */ '
+            '/* remaster: logout returns to the 800x600 shell, run_lift.py wdt_patches */'
+            % (mode_set, current, mode_set, logout[0]))
+    theme = sites.get('theme')
+    if theme and at(*theme):
+        out[theme[0]] = ('@replace:if (MEM32(esi + 0x24) == 0) goto L_%08X; '
+                         'ecx = MEM32(esi + 0x24); %s'
+                         % (sites['theme_target'], tag))
+    movie = sites.get('movie')
+    if movie and at(*movie):
+        out[movie[0]] = ('@replace:goto L_%08X; '
+                         '/* remaster: skip the WDT opening Bink movie, run_lift.py wdt_patches */'
+                         % sites['movie_target'])
+    art = sites.get('art')
+    if art and at(*art):
+        out[art[0]] = ('@replace:edx = 0x280u; '
+                       '/* remaster: WDT uses the shipped 640 art set, run_lift.py wdt_patches */')
+    thumbnail = sites.get('thumbnail')
+    if thumbnail and at(*thumbnail):
+        out[thumbnail[0]] = (
+            '@replace:if ((int32_t)esi >= 0 && (int32_t)edx >= 0) { RECOMP_CALL(%s); } '
+            '/* remaster: no gt<0 thumbnail surface, run_lift.py wdt_patches */'
+            % sites['thumbnail_call'])
+    return out
+
+
 # Leaving a match from the reconnection screen's "Leave Game" button skips the
 # score screen, the path that switches the display back to the 800x600 shell.
 # The WOL lobby and the menus that follow then stay at the match size. The
@@ -2017,6 +2205,7 @@ def targets():
                                                  **page_cursor_patches(code, cs, 'gamemd'),
                                                  **page_cursor_palette_patches(code, cs, 'gamemd'),
                                                  **yr_online_patches(code, cs), **yr_startup_order_patches(code, cs),
+                                                 **wdt_patches(code, cs, 'gamemd'),
                                                  **reconnect_patches(code, cs, 'gamemd'),
                                                  **live_resize_patches(code, cs, 'gamemd'),
                                                  **live_resize_menu_patches(code, cs),
@@ -2050,6 +2239,7 @@ def targets():
                                                **ra2_cache_patches(code, cs), **ra2_mode_cap_patches(code, cs),
                                                **ra2_load_patches(code, cs), **ra2_profile_patches(code, cs),
                                                **ra2_tab_patches(code, cs),
+                                               **wdt_patches(code, cs, 'game'),
                                                **reconnect_patches(code, cs, 'game'),
                                                **live_resize_patches(code, cs, 'game'),
                                                **web_url_patches(code, cs, 'game'),
