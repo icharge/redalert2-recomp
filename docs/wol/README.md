@@ -22,6 +22,7 @@ documents the client side and the contract between the two.
 | Members and launcher single sign-on (design for your decisions) | [members-and-sso.md](members-and-sso.md) |
 | Seasons, soft reset, archive, public leaderboard | [seasons.md](seasons.md) |
 | Yuri's Revenge Quick Co-op: what the button does, how to serve it | [co-op.md](co-op.md) |
+| World Domination Tour: what exists, how it works, status, and a Vera20k port | [handoff-wdt.md](handoff-wdt.md) |
 | Running, backing up and upgrading the server | [operations.md](operations.md) |
 | Where the shared ranked server stands, and the next steps | [handoff-shared-ranked-server.md](handoff-shared-ranked-server.md) |
 | What was missing for it, task by task | [shared-ranked-server-gap-analysis.md](shared-ranked-server-gap-analysis.md) |
