@@ -17,6 +17,48 @@ static size_t skip_name(const uint8_t *t, size_t p, size_t size) {
     return p + 2 <= size ? p + 2 : 0;
 }
 
+/* Where a template's last control ends (not rounded up), or 0 when it is malformed. *count gets
+ * the number of controls. */
+static size_t template_end(const uint8_t *tmpl, size_t size, unsigned *count) {
+    if (size < 26 || r16(tmpl) != 1 || r16(tmpl + 2) != 0xFFFFu) return 0;
+    *count = r16(tmpl + 16);
+    size_t p = 26;
+    for (int k = 0; k < 3 && p; k++) p = skip_name(tmpl, p, size);   /* menu, class, title */
+    if (p && (r32(tmpl + 12) & 0x40u)) p = skip_name(tmpl, p + 6, size);   /* DS_SETFONT */
+    for (unsigned i = 0; i < *count && p; i++) {
+        p = (p + 3) & ~(size_t)3;
+        if (p + 24 > size) return 0;
+        p += 24;
+        p = skip_name(tmpl, p, size);                     /* class */
+        if (p) p = skip_name(tmpl, p, size);              /* title */
+        if (p && p + 2 <= size) p += 2 + r16(tmpl + p);   /* creation data */
+        else p = 0;
+    }
+    return p <= size ? p : 0;
+}
+
+size_t ra2_dialog_add_button(const uint8_t *tmpl, size_t size, uint8_t *out, size_t cap, uint32_t id,
+                             const char *title, int x, int y, int cx, int cy) {
+    unsigned count;
+    size_t p = template_end(tmpl, size, &count);
+    size_t len = strlen(title);
+    if (!p || count >= 0xFFFFu) return 0;
+    size_t end = (p + 3) & ~(size_t)3, item = 24 + 4 + 2 * (len + 1) + 2;   /* fixed part, class, title, data */
+    if (end + item > cap || p > cap) return 0;
+
+    memcpy(out, tmpl, p);
+    memset(out + p, 0, end - p);
+    w16(out + 16, (uint16_t)(count + 1));
+    uint8_t *b = out + end;
+    w32(b, 0), w32(b + 4, 0), w32(b + 8, 0x5000000Bu);   /* WS_CHILD | WS_VISIBLE | BS_OWNERDRAW */
+    w16(b + 12, (uint16_t)x), w16(b + 14, (uint16_t)y), w16(b + 16, (uint16_t)cx), w16(b + 18, (uint16_t)cy);
+    w32(b + 20, id);
+    w16(b + 24, 0xFFFFu), w16(b + 26, 0x0080u);           /* Button */
+    for (size_t i = 0; i <= len; i++) w16(b + 28 + 2 * i, (uint16_t)(unsigned char)title[i]);
+    w16(b + 28 + 2 * (len + 1), 0);                      /* no creation data */
+    return end + item;
+}
+
 size_t ra2_map_dialog(const uint8_t *tmpl, size_t size, uint8_t *out, size_t cap, uint32_t list_id,
                       uint32_t edit_id, int edit_h) {
     if (size < 26 || r16(tmpl) != 1 || r16(tmpl + 2) != 0xFFFFu) return 0;

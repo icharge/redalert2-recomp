@@ -1526,6 +1526,28 @@ WDT_SITES = {
         'ini_height': (0x007AFC38, 'c70588eba800e0010000'),
         'pick_update': (0x0076D0D9, '898660040000'),
         'pick': (0x0076D26F, '898660040000'),
+        # The same three fixes the RA2 table has, found by the identical byte
+        # shapes in the YR build (checked against the YR decompile's layout).
+        'wol_to_game': (0x007AFDDD, '83fe060f84'),
+        # The game-type menu's skin test (dialogs 0x10E and 0x11C) lists the ids the game draws as
+        # its menu buttons; the "World Domination Tour" button (0x6E3) is not among them in YR.
+        # The page adds the button to the template (src/web/wdt_menu.c); this makes the game draw it.
+        'menu_button': (0x00609612, '3de4060000'),
+        'menu_button_target': 0x00609693,
+        # The menu dialog's own proc (FUN_007988C0) has no case for the button: this is the switch
+        # step after "sub eax, 0x6e2"'s predecessor; 0x6E3 becomes WOLWelcomeChoice 3.
+        'menu_proc': (0x00798D50, '2de2060000'),
+        'menu_proc_exit': 0x00798DCA,
+        # YR looks its World Domination data up under "MD" names (WDTMAPMD.INI, WDTChoiceMD.ini) that
+        # no install ships: the art, the maps and the layouts are RA2's wdt.mix, whose files are
+        # WDTMAP.INI and WDTChoice.ini. Each push of such a name first rewrites the name in place.
+        'ini_names': [(0x0076C45B, '68188e8400', 0x00848E18, 'WDTMAP.INI'),
+                      (0x0078825F, '68188e8400', 0x00848E18, 'WDTMAP.INI'),
+                      (0x007AFB03, '6864d88400', 0x0084D864, 'WDTChoice.ini')],
+        'theme': (0x00769355, '8b4e248b01ff507c'),
+        'theme_target': 0x00769390,
+        'movie': (0x00768690, '7432'),
+        'movie_target': 0x007686C4,
         'game_start': (0x007A7B60, '81ec90000000'),
         'logout': (0x007A5220, '8b44240885c07c09'),
         'current_width': 0x8A00A4,
@@ -1625,6 +1647,30 @@ def wdt_patches(code, cs, target):
         out[theme[0]] = ('@replace:if (MEM32(esi + 0x24) == 0) goto L_%08X; '
                          'ecx = MEM32(esi + 0x24); %s'
                          % (sites['theme_target'], tag))
+    menu_button = sites.get('menu_button')
+    if menu_button and at(*menu_button):
+        # The original compare stays (the jump after it reads its flags); 0x6E3 is accepted first.
+        out[menu_button[0]] = ('@replace:if (eax == 0x6E3u) goto L_%08X; '
+                               '_flag_a = (uint32_t)(eax); _flag_b = (uint32_t)(0x6E4u); '
+                               '_cf = (uint32_t)CMP_B(_flag_a, _flag_b); _flag_k = FK_CMP; '
+                               '/* remaster: the WDT menu button is a menu button in YR too, run_lift.py wdt_patches */'
+                               % sites['menu_button_target'])
+    for va, shape, name_va, name in sites.get('ini_names', ()):
+        if at(va, shape):
+            writes = ''.join('MEM8(0x%08XU) = 0x%02X; ' % (name_va + i, c) for i, c in enumerate(name.encode() + b'\0'))
+            out[va] = ('@replace:' + writes + 'PUSH32(esp, 0x%08XU); ' % name_va +
+                       '/* remaster: YR reads the RA2 WDT data files, run_lift.py wdt_patches */')
+    menu_proc = sites.get('menu_proc')
+    if menu_proc and at(*menu_proc):
+        # 0x6E3 answers like the 0x771 case beside it (store the choice, hand the id to the control
+        # object); every other id takes the original compare so the jumps after it still work.
+        out[menu_proc[0]] = ('@replace:if (eax == 0x6E3u) { MEM32(0xA8B244) = 3; eax = MEM32(ecx); '
+                             'PUSH32(esp, 0x6E3u); PUSH32(esp, esi); RECOMP_THAI_ICALL(MEM32(eax + 0x4)); '
+                             'RECOMP_FLAGS_IN(); goto L_%08X; } '
+                             '_flag_a = (uint32_t)(eax); _flag_b = (uint32_t)(0x6E2u); '
+                             '_cf = (uint32_t)CMP_B(_flag_a, _flag_b); eax = eax - 0x6E2u; _flag_k = FK_CMP; '
+                             '/* remaster: the WDT menu button works in YR too, run_lift.py wdt_patches */'
+                             % sites['menu_proc_exit'])
     movie = sites.get('movie')
     if movie and at(*movie):
         out[movie[0]] = ('@replace:goto L_%08X; '

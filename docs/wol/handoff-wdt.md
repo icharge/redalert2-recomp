@@ -69,13 +69,20 @@ a 16-bit kind, a 16-bit big-endian length, and that many bytes padded to a multi
 client's `WDTState` constructor (RA2 `0x76AC90`) walks exactly this shape. The codec is
 `server/src/wdt/codec.ts`; keep it the only place that knows the layout.
 
-Tags seen in the parser: `NACK`, `TOTK`, `CRTK`, `CYLN`, `WURL`, `SDSC`, `LDSC`, `MPVC`, `HSVC`,
-`CMID`, `CYID`, `TICC`, and six more that the codec tolerates and ignores.
+The parser reads exactly these 12 tags and no others (checked against the RA2 1.001 decompile,
+`D:\projects\ra2-1001-decomp\src\m85\src\wdtnet.cpp`): `NACK`, `TOTK`, `CRTK`, `CYLN`, `WURL`,
+`SDSC`, `LDSC`, `MPVC`, `HSVC`, `CMID`, `CYID`, `TICC`. `TOTK` present means the previous cycle
+(`TOTK+1` ticks, no `MPVC`, no `TICC`); otherwise `CRTK+1` ticks and `CYLN+1` days.
 
-- `MPVC`: 30 territory records of 44 bytes (id, art/name index, stat groups, two 32-bit map
-  coordinates).
-- `HSVC`: the owner map, two bits per (row, column) cell, low bits first. Row 0 and 1 are the two
-  sides, the last row is neutral.
+- `MPVC`: 30 territory records of 44 bytes: seed (u16 BE), unit count, tech level, credits (u16 BE),
+  map type and theater, time, width, height, players, resources, eight min/max/default triples,
+  then `UserModBooleans` and `Booleans` (u32 BE each). The last two are game option flags, not map
+  coordinates: the territory pick copies `Booleans` into the session options (0x4 allies, 0x10
+  bases, 0x20 MCV redeploy, 0x100 crates, 0x200 superweapons, 0x400 short game). Map positions come
+  from the click map's INI. An earlier codec wrote x/y there, which switched those options at random.
+- `HSVC`: the owner map, two bits per (row, column) cell, low bits first, **each row padded to a
+  whole byte** (8 bytes for 30 territories; the client restarts at a byte boundary per tick). An
+  earlier codec packed rows back to back, which shifted every row after the first.
 - `CYID`, `CYLN`, `TICC`, `CMID`: cycle id, length, tick count, map id.
 - `WURL`, `SDSC`, `LDSC`: the page URL and the short and long cycle description.
 
@@ -152,6 +159,29 @@ Every site is checked by its bytes first; a different build gets none. Both edit
 | `theme` | skips a theme with no song stream | a null dereference aborted the screen transition |
 | `thumbnail` | skips the `gt<0.bmp` surface | the second login after a WDT match crashed |
 
+## Yuri's Revenge (added 3 Dec 2026)
+
+YR has the whole WDT client in `gamemd.exe` (`WDT_Setup_Game` `0x7AFB90`, the map screen
+`0x76ED10`, `Request_WDT_Cycle` `0x797800`) but ships no way in and no data. Four pieces make it work,
+all in `run_lift.py` `WDT_SITES['gamemd']` unless noted. Verified headless on the YR fast build: the menu
+button, the 640 mode prompt, the faction screen, the state fetch (`current` 1532 bytes, `previous` 196)
+and the North America map with a pickable white territory row. Not verified: a territory click through
+to a match, and a two-client match.
+
+| Piece | Where | What |
+|---|---|---|
+| `movie` `0x768690`, `theme` `0x769355`, `wol_to_game` `0x7AFDDD` | lift patch | the same byte shapes as RA2's `0x7299C0`, `0x72A685`, `0x7AFDDD` |
+| menu button | `src/web/wdt_menu.c` | user32's template swap (the hook `map_search.c` chains to) adds a `GUI:PlayWDT` button, control `0x6E3`, to dialog `0x10E` at the first free slot under Community; RA2's menu already has it |
+| `menu_button` `0x609612` | lift patch | the skin test for types `0x10E`/`0x11C` lists the ids it draws as menu buttons; `0x6E3` is accepted first and the original compare stays for the jump after it |
+| `menu_proc` `0x798D50` | lift patch | the menu's own proc (`FUN_007988C0`) has no `0x6E3` case; one is added that stores `WOLWelcomeChoice = 3` (`0xA8B244`) and hands the id to the control, as the `0x771` case beside it does |
+| `ini_names` | lift patch | YR asks for `WDTMAPMD.INI` and `WDTChoiceMD.ini`, which no install ships (`wdt.mix` holds RA2's `WDTMAP.INI` and `WDTChoice.ini`). Without the files the map screen runs with an empty INI and draws **black**. Each push of such a name first rewrites the name in place in `.data` |
+
+The order in YR is: menu button, then the connect wait (`0xC4`), then the "keep this display mode"
+prompt (`0xD9`, an Ok/Cancel with a 15 s fallback that restores the old mode), then the side select
+(`0x125`), then `RequestWDTState` current and previous, then the map. RA2's `0xFB` Yes/No is a
+different dialog. `e2e` probe notes: the Ok button is at game pixels (467, 340) in the 640 mode; the
+screenshot is twice the game pixels there.
+
 The stock 640x480 display switch is **kept** (`resolution` is not patched): the WDT layout, click
 map and selection screen are authored for 640 and misplace when drawn unscaled in a wide window.
 
@@ -194,8 +224,9 @@ did not establish. The server shows no error; the cause is on the client side.
 `parse_roster` dropped any roster for a channel other than the current one, so the game had no
 peers. The original branch adopted that channel silently; the port had left it out because
 `web-port` reverted it for every mode. The edit that restores it **only while the WDT screen is up
-(`g_wdt_screen`)** is in the working tree, built into the fast build `b1ab72c203b2f333` (RA2) and
-`1e54f790f93c7a56` (YR), and **not yet tested by the user**. The success signal is the console line
+(`g_wdt_screen`)** is in the working tree, built into the fast build `1e54f790f93c7a56` (RA2) and
+`a00111afa5c0f540` (YR, rebuilt with the movie, theme and passive-peer patches), and **not yet
+tested by the user**. The success signal is the console line
 `[wol] adopted WDT game channel #WDTmatch` on each client, and both clients staying connected.
 
 **If that is not it**, the next suspects, in order:

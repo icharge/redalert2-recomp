@@ -955,9 +955,36 @@ static int buddy_unknown_command(const char *line) {
     return 0;
 }
 
+/* Is `nick` one of the entries in a 353 name list ("@a,0,50,0 b,0,50,0")? */
+static int roster_has_nick(const char *names, const char *nick) {
+    size_t nick_length = strlen(nick);
+    while (*names) {
+        while (*names == ' ') names++;
+        while (*names == '@' || *names == '+' || *names == '%') names++;
+        const char *end = names;
+        while (*end && *end != ',' && *end != ' ' && *end != '\r' && *end != '\n') end++;
+        if ((size_t)(end - names) == nick_length && !strncmp(names, nick, nick_length)) return 1;
+        names = end;
+        while (*names && *names != ' ') names++;
+    }
+    return 0;
+}
+
 static void parse_roster(const char *line) {
     char channel[48];
-    if (sscanf(line, ":%*s 353 %*s %*s %47s", channel) != 1 || strcmp(channel, g_current_channel)) return;
+    if (sscanf(line, ":%*s 353 %*s %*s %47s", channel) != 1) return;
+    if (strcmp(channel, g_current_channel)) {
+        /* The WDT match bot adds both players to its game room (#WDTmatch) and sends that
+         * room's roster without a JOIN. Adopt the channel silently, only while the WDT
+         * screen is up: the WDT match window treats an OnChannelJoin here as a failed
+         * matching-server lookup, while STARTG only needs the channel and the user list.
+         * Lobby rosters never take over, and no other mode adopts anything. */
+        const char *roster = strrchr(line, ':');
+        if (!g_wdt_screen || !roster || channel[0] != '#' || !strncmp(channel + 1, "Lob_", 4)) return;
+        if (!roster_has_nick(roster + 1, g_nick)) return;
+        copy_text(g_current_channel, sizeof g_current_channel, channel);
+        fprintf(stderr, "[wol] adopted WDT game channel %s\n", channel);
+    }
     /* The native guest validates NET_GO against the WOL host's identity. The
      * host can already have left the chat room while that UDP packet is in flight. */
     if (g_session.game_id[0] && !strcmp(g_session.channel, g_current_channel)) return;

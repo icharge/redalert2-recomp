@@ -437,10 +437,13 @@ class WDTPatchTests(unittest.TestCase):
     def image(target, corrupt=None):
         sites = WDT_SITES[target]
         code = bytearray(0x00800000)
-        for name in ('hover', 'resolution', 'prompt', 'ini_width', 'ini_height', 'pick', 'pick_update', 'game_start', 'logout', 'art', 'thumbnail'):
+        for name in ('hover', 'resolution', 'prompt', 'ini_width', 'ini_height', 'pick', 'pick_update', 'game_start', 'logout', 'art', 'thumbnail', 'wol_to_game', 'theme', 'movie', 'menu_button', 'menu_proc'):
             if name not in sites:
                 continue
             va, shape = sites[name]
+            raw = bytes.fromhex(shape)
+            code[va:va + len(raw)] = raw
+        for va, shape, _, _ in sites.get('ini_names', ()):
             raw = bytes.fromhex(shape)
             code[va:va + len(raw)] = raw
         if corrupt is not None:
@@ -484,6 +487,44 @@ class WDTPatchTests(unittest.TestCase):
                 body = patches[sites['logout'][0]]
                 self.assertIn('ecx = 0x320u; edx = 0x258u;', body)
                 self.assertIn('MEM32(0x%08Xu) != 0x320u' % sites['current_width'], body)
+
+    def test_both_editions_skip_the_bink_opening_and_a_themeless_song_and_free_the_passive_peer(self):
+        # Yuri's Revenge lacked these three; its WDT screen then closed on the Bink opening.
+        for target in ('game', 'gamemd'):
+            with self.subTest(target=target):
+                sites = WDT_SITES[target]
+                patches = wdt_patches(self.image(target), 0, target)
+                self.assertIn('goto L_%08X;' % sites['movie_target'], patches[sites['movie'][0]])
+                self.assertIn('goto L_%08X;' % sites['theme_target'], patches[sites['theme'][0]])
+                self.assertIn('ra2_wdt_passive_peer()', patches[sites['wol_to_game'][0]])
+
+    def test_yuris_revenge_menu_skin_test_accepts_the_wdt_button_and_keeps_its_compare(self):
+        sites = WDT_SITES['gamemd']
+        patches = wdt_patches(self.image('gamemd'), 0, 'gamemd')
+        body = patches[sites['menu_button'][0]]
+        self.assertIn('if (eax == 0x6E3u) goto L_%08X;' % sites['menu_button_target'], body)
+        self.assertIn('_flag_b = (uint32_t)(0x6E4u);', body)   # the compare the next jump reads
+        self.assertNotIn('menu_button', WDT_SITES['game'])      # RA2 already has the button
+
+    def test_yuris_revenge_reads_the_ra2_wdt_data_files(self):
+        sites = WDT_SITES['gamemd']
+        patches = wdt_patches(self.image('gamemd'), 0, 'gamemd')
+        for va, shape, name_va, name in sites['ini_names']:
+            body = patches[va]
+            self.assertIn('MEM8(0x%08XU) = 0x%02X;' % (name_va, ord(name[0])), body)
+            self.assertIn('MEM8(0x%08XU) = 0x00;' % (name_va + len(name)), body)   # the new end of the name
+            self.assertIn('PUSH32(esp, 0x%08XU);' % name_va, body)
+        self.assertNotIn('ini_names', WDT_SITES['game'])
+
+    def test_yuris_revenge_menu_proc_answers_the_wdt_button_with_choice_3(self):
+        sites = WDT_SITES['gamemd']
+        patches = wdt_patches(self.image('gamemd'), 0, 'gamemd')
+        body = patches[sites['menu_proc'][0]]
+        self.assertIn('MEM32(0xA8B244) = 3;', body)            # Session.WOLWelcomeChoice
+        self.assertIn('PUSH32(esp, 0x6E3u);', body)
+        self.assertIn('goto L_%08X;' % sites['menu_proc_exit'], body)
+        self.assertIn('_flag_b = (uint32_t)(0x6E2u);', body)   # the original sub's flags stay
+        self.assertNotIn('menu_proc', WDT_SITES['game'])
 
     def test_a_territory_pick_is_reported_to_the_lobby(self):
         for target in ('game', 'gamemd'):

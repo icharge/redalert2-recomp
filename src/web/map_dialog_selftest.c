@@ -85,6 +85,24 @@ int main(void) {
     tmpl[0] = 0;                                                             /* not a DLGTEMPLATEEX */
     assert(ra2_map_dialog(tmpl, n, out, sizeof out, 1363, 0x7FFEu, 12) == 0);
 
+    /* a push button added last: the controls before it are as they were */
+    n = game_template();
+    m = ra2_dialog_add_button(tmpl, n, out, sizeof out, 0x6E3, "GUI:PlayWDT", 425, 284, 108, 23);
+    assert(m > n);
+    assert(controls(out, c) == 4);
+    assert(c[0][0] == 0xFFFFFFFFu && c[1][0] == 1363 && c[1][3] == 78 && c[2][0] == 1733);
+    assert(c[3][0] == 0x6E3 && c[3][1] == 0x80 && c[3][6] == 0x5000000Bu);
+    assert(c[3][2] == 425 && c[3][3] == 284 && c[3][4] == 108 && c[3][5] == 23);
+    assert(r16(tmpl + 16) == 3);                                             /* the game's is not touched */
+    assert(m == ((n + 3) & ~(size_t)3) + 24 + 4 + 2 * (strlen("GUI:PlayWDT") + 1) + 2);
+    {   /* its label is the UTF-16 key, right after the class */
+        size_t at_title = ((n + 3) & ~(size_t)3) + 28;
+        for (size_t i = 0; i <= strlen("GUI:PlayWDT"); i++) assert(r16(out + at_title + 2 * i) == (uint8_t)"GUI:PlayWDT"[i]);
+    }
+    assert(ra2_dialog_add_button(tmpl, n, out, n, 0x6E3, "GUI:PlayWDT", 0, 0, 1, 1) == 0);   /* no room */
+    tmpl[0] = 0;                                                             /* not a DLGTEMPLATEEX */
+    assert(ra2_dialog_add_button(tmpl, n, out, sizeof out, 0x6E3, "GUI:PlayWDT", 0, 0, 1, 1) == 0);
+
     puts("map_dialog_selftest: ok");
     return 0;
 }

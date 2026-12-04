@@ -51,8 +51,10 @@ static int keep_none(const char *text, uint32_t data, void *ctx) {
 }
 
 /* user32's swap hook: the screen's template, with the box. 0 leaves the game's. */
+uint32_t web_wdt_menu_template(uint32_t id, uint32_t tmpl);   /* wdt_menu.c: the other template this hook edits */
+
 static uint32_t with_search_box(uint32_t id, uint32_t tmpl) {
-    if (!is_map_screen(id)) return 0;
+    if (!is_map_screen(id)) return web_wdt_menu_template(id, tmpl);
     uint8_t *out = g_templates[id == 0xCDu];
     size_t n = ra2_map_dialog((const uint8_t *)(uintptr_t)tmpl, TEMPLATE_BYTES, out, sizeof g_templates[0],
                               MAP_LIST_ID, SEARCH_ID, SEARCH_HEIGHT);
